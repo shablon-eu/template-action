@@ -45,6 +45,35 @@ To check templates in pull requests without changing anything, set `dryRun: true
 | `dryRun`   | no       | `false`                  | Validate and report what would change, without creating or updating anything. |
 | `slugFrom` | no       | `file`                   | How the slug is derived: `file` uses the file name, `path` keeps the folders below `basePath`. See [Slug modes](#slug-modes). |
 | `prune`    | no       | `disable`                | What to do with a Shablon template that has the slug of a `variants:` file but matches none of its variants: `disable` sets `enabled: false`, `delete` deletes it, `warn` leaves it as it is and adds a warning annotation. See [Removed variants](#removed-variants). |
+| `pinEnvironments` | no  |                          | Environments (slugs or ids, separated by commas or newlines) in which every synced template is pinned to its current version. See [Pinning versions per environment](#pinning-versions-per-environment). |
+
+### Pinning versions per environment
+
+By default, every environment uses a template's newest version as soon as it is synced. To change production emails only when you release, sync without pinning on every push, and set `pinEnvironments` in the release workflow:
+
+```yaml
+on:
+  release:
+    types: [published]
+
+jobs:
+  release-templates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shablon-eu/template-action@v1
+        with:
+          apiKey: ${{ secrets.SHABLON_API_KEY }}
+          basePath: templates
+          pinEnvironments: production
+```
+
+This syncs the templates and then pins each one, changed or not, to its current version in `production`. Later syncs without `pinEnvironments` leave the pins alone, so production keeps the released version until the next release.
+
+- Nothing is pinned if a template fails to sync. An unknown environment fails the run before anything is synced.
+- Until a template is pinned for the first time, the environment uses its newest version. Run the release workflow once to start, and note that a template added between releases is available in production right away.
+- Only the content (subject, markup, schema) is versioned. Changes to `enabled`, `final`, `discriminator` and so on, as well as pruning, apply to all environments immediately.
+- To unpin a template, do so in Shablon.
 
 ### Outputs
 
@@ -234,7 +263,8 @@ Pruning only applies to slugs with `variants:`. For a template without `variants
    - not found: the template is **created** with that slug;
    - found: the template is **updated**, but only if something changed. Changes to `name`/`enabled`/`final`/`group`/`snippet`/`discriminator` are sent on their own. Changes to `subject`/`markup`/`schema` create a new template version. Unchanged templates are skipped, so re-running the workflow doesn't create a new version each time.
 3. **Prune.** Templates of a variant slug that match no variant are disabled, deleted or reported, depending on `prune`.
-4. **Report.** Errors and warnings show up as annotations on the offending file and line in the workflow run and in the PR "Files changed" view. A summary table is written to the job summary.
+4. **Pin.** With `pinEnvironments`, every synced template is pinned to its current version in those environments.
+5. **Report.** Errors and warnings show up as annotations on the offending file and line in the workflow run and in the PR "Files changed" view. A summary table is written to the job summary.
 
 ## Development
 

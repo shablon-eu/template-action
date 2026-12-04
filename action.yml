@@ -33,6 +33,11 @@ inputs:
       Shablon resolves `<mj-include path="partials/header.mjml" />` to.
     required: false
     default: file
+  pinEnvironments:
+    description: >-
+      Environments (slugs or ids, separated by commas or newlines) in which every synced template is pinned to its
+      current version, so that later syncs don't change the emails sent there until the next run that pins them.
+    required: false
 
 outputs:
   created:
