@@ -74,6 +74,15 @@ export class ShablonClient {
     return found.filter((t) => t.slug === slug);
   }
 
+  /** Any one template, or undefined if there are none. */
+  async findAny() {
+    for (const snippet of ['false', 'true']) {
+      const page = await this.request('GET', `/v1/templates?snippet=${snippet}&limit=1`);
+      if (page?.data?.length) return page.data[0];
+    }
+    return undefined;
+  }
+
   getTemplate(id) {
     return this.request('GET', `/v1/templates/${encodeURIComponent(id)}`);
   }
@@ -88,6 +97,17 @@ export class ShablonClient {
 
   deleteTemplate(id) {
     return this.request('DELETE', `/v1/templates/${encodeURIComponent(id)}`);
+  }
+
+  /** Active version, and the pinned version per environment. */
+  getDelivery(id) {
+    return this.request('GET', `/v1/templates/${encodeURIComponent(id)}/delivery`);
+  }
+
+  pinVersion(id, environment, version) {
+    return this.request('PATCH', `/v1/templates/${encodeURIComponent(id)}/delivery/${encodeURIComponent(environment)}`, {
+      pinnedVersion: version,
+    });
   }
 }
 

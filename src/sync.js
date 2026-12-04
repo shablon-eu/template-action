@@ -15,6 +15,7 @@ export const PRUNE_MODES = ['disable', 'delete', 'warn'];
  * @property {SyncAction} action
  * @property {string} id
  * @property {string[]} changed
+ * @property {boolean} [orphan] a remote template that matches no local variant
  * @property {string} [note]    extra detail for logs and the summary
  * @property {string} [warning] set for orphaned templates when `prune: warn`
  */
@@ -87,6 +88,7 @@ export async function syncVariants(client, set, { dryRun = false, prune = 'disab
     if (prune === 'warn') {
       results.push({
         slug: label,
+        orphan: true,
         action: 'orphaned',
         id: orphan.id,
         changed: [],
@@ -97,12 +99,12 @@ export async function syncVariants(client, set, { dryRun = false, prune = 'disab
       });
     } else if (prune === 'delete') {
       if (!dryRun) await client.deleteTemplate(orphan.id);
-      results.push({ slug: label, action: 'deleted', id: orphan.id, changed: [], note: what });
+      results.push({ slug: label, orphan: true, action: 'deleted', id: orphan.id, changed: [], note: what });
     } else if (orphan.enabled === false) {
-      results.push({ slug: label, action: 'unchanged', id: orphan.id, changed: [], note: `${what}, already disabled` });
+      results.push({ slug: label, orphan: true, action: 'unchanged', id: orphan.id, changed: [], note: `${what}, already disabled` });
     } else {
       if (!dryRun) await client.updateTemplate(orphan.id, { enabled: false });
-      results.push({ slug: label, action: 'disabled', id: orphan.id, changed: ['enabled'], note: what });
+      results.push({ slug: label, orphan: true, action: 'disabled', id: orphan.id, changed: ['enabled'], note: what });
     }
   }
   return results;

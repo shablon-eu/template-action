@@ -37012,6 +37012,14 @@ var ShablonClient = class {
     }
     return found.filter((t) => t.slug === slug);
   }
+  /** Any one template, or undefined if there are none. */
+  async findAny() {
+    for (const snippet of ["false", "true"]) {
+      const page = await this.request("GET", `/v1/templates?snippet=${snippet}&limit=1`);
+      if (page?.data?.length) return page.data[0];
+    }
+    return void 0;
+  }
   getTemplate(id) {
     return this.request("GET", `/v1/templates/${encodeURIComponent(id)}`);
   }
@@ -37023,6 +37031,15 @@ var ShablonClient = class {
   }
   deleteTemplate(id) {
     return this.request("DELETE", `/v1/templates/${encodeURIComponent(id)}`);
+  }
+  /** Active version, and the pinned version per environment. */
+  getDelivery(id) {
+    return this.request("GET", `/v1/templates/${encodeURIComponent(id)}/delivery`);
+  }
+  pinVersion(id, environment, version) {
+    return this.request("PATCH", `/v1/templates/${encodeURIComponent(id)}/delivery/${encodeURIComponent(environment)}`, {
+      pinnedVersion: version
+    });
   }
 };
 function formatErrorBody(status, data) {
@@ -37673,6 +37690,42 @@ function toTemplateError(err, fallback = {}) {
   return new TemplateError(message, fallback);
 }
 
+// src/pin.js
+function parseEnvironments(input) {
+  return [...new Set(input.split(/[,\n]/).map((s) => s.trim()).filter(Boolean))];
+}
+function findEnvironment(delivery, environment) {
+  const found = delivery.environments.find((e) => e.slug === environment || e.id === environment);
+  if (!found) {
+    const available = delivery.environments.map((e) => e.slug).join(", ") || "none";
+    throw new Error(
+      `Environment "${environment}" (\`pinEnvironments\` input) does not exist or the API key may not use it. Available: ${available}.`
+    );
+  }
+  return found;
+}
+async function checkEnvironments(client, environments) {
+  const template = await client.findAny();
+  if (!template) return;
+  const delivery = await client.getDelivery(template.id);
+  for (const environment of environments) findEnvironment(delivery, environment);
+}
+async function pinTemplate(client, id, environments, { snippet = false } = {}) {
+  const delivery = await client.getDelivery(id);
+  const version = delivery.activeVersion;
+  if (version === null || version === void 0) throw new Error(`Template ${id} has no active version to pin.`);
+  for (const environment of environments) {
+    if (findEnvironment(delivery, environment).pinnedVersion === version) continue;
+    try {
+      await client.pinVersion(id, environment, version);
+    } catch (err) {
+      if (!snippet || !(err instanceof ApiError) || err.status !== 400) throw err;
+      return { note: "not pinned", warning: `Snippet could not be pinned in "${environment}": ${err.message}` };
+    }
+  }
+  return { note: `pinned to version ${version} in ${environments.join(", ")}` };
+}
+
 // src/sync.js
 import { isDeepStrictEqual } from "node:util";
 import path7 from "node:path";
@@ -37708,6 +37761,7 @@ async function syncVariants(client, set, { dryRun = false, prune = "disable" } =
     if (prune === "warn") {
       results.push({
         slug: label,
+        orphan: true,
         action: "orphaned",
         id: orphan.id,
         changed: [],
@@ -37716,12 +37770,12 @@ async function syncVariants(client, set, { dryRun = false, prune = "disable" } =
       });
     } else if (prune === "delete") {
       if (!dryRun) await client.deleteTemplate(orphan.id);
-      results.push({ slug: label, action: "deleted", id: orphan.id, changed: [], note: what });
+      results.push({ slug: label, orphan: true, action: "deleted", id: orphan.id, changed: [], note: what });
     } else if (orphan.enabled === false) {
-      results.push({ slug: label, action: "unchanged", id: orphan.id, changed: [], note: `${what}, already disabled` });
+      results.push({ slug: label, orphan: true, action: "unchanged", id: orphan.id, changed: [], note: `${what}, already disabled` });
     } else {
       if (!dryRun) await client.updateTemplate(orphan.id, { enabled: false });
-      results.push({ slug: label, action: "disabled", id: orphan.id, changed: ["enabled"], note: what });
+      results.push({ slug: label, orphan: true, action: "disabled", id: orphan.id, changed: ["enabled"], note: what });
     }
   }
   return results;
@@ -37826,6 +37880,7 @@ async function run() {
     setFailed(`Invalid \`slugFrom\` input "${slugFrom}". Use one of: ${SLUG_MODES.join(", ")}.`);
     return;
   }
+  const pinEnvironments = parseEnvironments(getInput("pinEnvironments"));
   const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
   const basePath = path8.resolve(workspace, basePathInput);
   info(`Looking for templates in ${basePath}${dryRun ? " (dry run)" : ""}`);
@@ -37854,12 +37909,22 @@ async function run() {
   const describeTemplate = (t) => t.variants ? `${t.slug} (${t.variants.map((v) => v.key).join(", ")})` : t.slug;
   info(`Found ${templates.length} template${templates.length === 1 ? "" : "s"}: ${templates.map(describeTemplate).join(", ")}`);
   const client = new ShablonClient({ apiKey, apiUrl });
+  if (pinEnvironments.length > 0) {
+    try {
+      await checkEnvironments(client, pinEnvironments);
+    } catch (err) {
+      setFailed(`Nothing was synced: ${err.message}`);
+      return;
+    }
+  }
   const results = [];
   const syncErrors = [];
+  const toPin = [];
   for (const template of templates) {
     try {
       for (const result of await syncDefinition(client, template, { dryRun, prune })) {
         results.push(result);
+        if (!result.orphan) toPin.push({ template, result });
         const detail = [result.changed.join(", "), result.note].filter(Boolean).join("; ");
         const verb = dryRun && result.action !== "unchanged" && result.action !== "orphaned" ? "would be " : "";
         info(`${icon(result.action)} ${result.slug}: ${verb}${result.action}${detail ? ` (${detail})` : ""}`);
@@ -37868,13 +37933,32 @@ async function run() {
         }
       }
     } catch (err) {
-      const e = err instanceof TemplateError ? err : new TemplateError(err instanceof ApiError ? err.message : String(err?.message ?? err), {
-        slug: template.slug,
-        file: template.configFile ?? template.mjmlFile
-      });
+      const e = withTemplate(err, template);
       syncErrors.push(e);
       annotate(e, workspace);
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) break;
+    }
+  }
+  const pinErrors = [];
+  if (pinEnvironments.length > 0) {
+    const where = pinEnvironments.join(", ");
+    if (syncErrors.length > 0) {
+      warning(`No versions were pinned in ${where}, because not all templates could be synced.`);
+    } else if (dryRun) {
+      info(`\u{1F4CC} ${toPin.length} template${toPin.length === 1 ? "" : "s"} would be pinned to the synced version in ${where}`);
+    } else {
+      for (const { template, result } of toPin) {
+        try {
+          const { note, warning: warning2 } = await pinTemplate(client, result.id, pinEnvironments, { snippet: template.payload?.snippet });
+          result.note = [result.note, note].filter(Boolean).join("; ");
+          info(`\u{1F4CC} ${result.slug}: ${note}`);
+          if (warning2) annotate(withTemplate(new Error(warning2), template), workspace, "warning");
+        } catch (err) {
+          const e = withTemplate(err, template);
+          pinErrors.push(e);
+          annotate(e, workspace);
+        }
+      }
     }
   }
   const count = (action) => results.filter((r) => r.action === action).map((r) => r.slug);
@@ -37883,10 +37967,19 @@ async function run() {
   setOutput("unchanged", JSON.stringify(count("unchanged")));
   setOutput("disabled", JSON.stringify(count("disabled")));
   setOutput("deleted", JSON.stringify(count("deleted")));
-  await writeSummary(results, syncErrors, workspace, dryRun);
+  await writeSummary(results, [...syncErrors, ...pinErrors], workspace, dryRun);
   if (syncErrors.length > 0) {
     setFailed(`Failed to sync ${syncErrors.length} of ${templates.length} templates. See the annotations above for details.`);
+  } else if (pinErrors.length > 0) {
+    setFailed(`All templates were synced, but ${pinErrors.length} of ${toPin.length} could not be pinned. See the annotations above for details.`);
   }
+}
+function withTemplate(err, template) {
+  if (err instanceof TemplateError) return err;
+  return new TemplateError(String(err?.message ?? err), {
+    slug: template.slug,
+    file: template.configFile ?? template.mjmlFile
+  });
 }
 function icon(action) {
   return { created: "\u2795", updated: "\u{1F504}", unchanged: "\u2714\uFE0F", disabled: "\u23F8\uFE0F", deleted: "\u{1F5D1}\uFE0F", orphaned: "\u26A0\uFE0F" }[action] ?? "\u2022";

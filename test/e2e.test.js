@@ -12,6 +12,10 @@ const dist = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist
 // In-memory fake of the Shablon templates API.
 const store = new Map();
 const requests = [];
+const versions = {}; // template id → active version
+const pinned = {}; // template id → { environment: version }
+let rejectPins = false;
+let lastId = 0;
 let server;
 let apiUrl;
 
@@ -31,14 +35,26 @@ before(async () => {
     if (req.method === 'GET' && url.pathname === '/v1/templates') {
       const snippet = url.searchParams.get('snippet') === 'true';
       const data = [...store.values()].filter(
-        (t) => t.slug === url.searchParams.get('slug') && Boolean(t.snippet) === snippet,
+        (t) => (!url.searchParams.has('slug') || t.slug === url.searchParams.get('slug')) && Boolean(t.snippet) === snippet,
       );
       return send(200, { data, nextCursor: null, isDone: true });
     }
     if (req.method === 'POST' && url.pathname === '/v1/templates') {
-      const id = `id_${store.size + 1}`;
+      const id = `id_${++lastId}`;
       store.set(id, { id, ...body });
       return send(200, { id, slug: body.slug });
+    }
+    const d = url.pathname.match(/^\/v1\/templates\/([^/]+)\/delivery(?:\/(.+))?$/);
+    if (d && store.has(d[1])) {
+      const pins = (pinned[d[1]] ??= {});
+      if (req.method === 'PATCH') {
+        if (rejectPins) return send(400, { reason: 'template is a snippet' });
+        pins[d[2]] = body.pinnedVersion;
+      }
+      return send(200, {
+        activeVersion: versions[d[1]] ?? 1,
+        environments: ['production', 'staging'].map((slug) => ({ id: `env_${slug}`, slug, pinnedVersion: pins[slug] ?? null })),
+      });
     }
     const m = url.pathname.match(/^\/v1\/templates\/(.+)$/);
     if (m && store.has(m[1])) {
@@ -49,6 +65,7 @@ before(async () => {
       }
       if (req.method === 'PATCH') {
         Object.assign(store.get(m[1]), body);
+        if (body.subject !== undefined) versions[m[1]] = (versions[m[1]] ?? 1) + 1;
         return send(200, { id: m[1] });
       }
     }
@@ -192,6 +209,70 @@ test('variants: create, edit rules in place, prune removed variant', async () =>
   assert.equal(r.status, 0, r.stdout);
   assert.match(r.stdout, /promo#id_\d+: deleted/);
   assert.equal(promos().length, 2);
+});
+
+test('pinEnvironments pins to the current version; other syncs leave the pin alone', async () => {
+  const files = (title) => ({ 'templates/pin.mjml': mjml(title) });
+  const pin = { pinEnvironments: 'production' };
+  const id = () => [...store.values()].find((t) => t.slug === 'pin')?.id;
+
+  let r = await runAction(files('One'), pin);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /pin: pinned to version 1 in production/);
+  assert.match(r.summary, /pinned to version 1 in production/);
+  assert.deepEqual(pinned[id()], { production: 1 });
+
+  r = await runAction(files('Two'));
+  assert.equal(r.status, 0, r.stdout);
+  assert.deepEqual(pinned[id()], { production: 1 });
+
+  r = await runAction(files('Two'), { ...pin, dryRun: 'true' });
+  assert.match(r.stdout, /1 template would be pinned/);
+  assert.deepEqual(pinned[id()], { production: 1 });
+
+  // Released without changes since the last sync: still moves the pin.
+  r = await runAction(files('Two'), { pinEnvironments: 'production, env_staging' });
+  assert.match(r.stdout, /pin: unchanged/);
+  assert.deepEqual(pinned[id()], { production: 2, env_staging: 2 });
+
+  const before = requests.length;
+  r = await runAction(files('Two'), pin);
+  assert.equal(r.status, 0, r.stdout);
+  assert.ok(!requests.slice(before).some((q) => q.method === 'PATCH'), 'already pinned');
+});
+
+test('an unknown environment fails before anything is synced', async () => {
+  const before = requests.length;
+  const r = await runAction({ 'templates/typo.mjml': mjml('T') }, { pinEnvironments: 'prod' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /Environment "prod".*Available: production, staging/);
+  assert.ok(requests.slice(before).every((q) => q.method === 'GET'));
+});
+
+test('nothing is pinned when a template fails to sync', async () => {
+  store.set('dup_a', { id: 'dup_a', slug: 'dup' });
+  store.set('dup_b', { id: 'dup_b', slug: 'dup' });
+  const r = await runAction({ 'templates/dup.mjml': mjml('D'), 'templates/fine.mjml': mjml('F') }, { pinEnvironments: 'production' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /fine: created/);
+  assert.match(r.stdout, /No versions were pinned in production/);
+  assert.equal(pinned[[...store.values()].find((t) => t.slug === 'fine').id], undefined);
+});
+
+test('a rejected pin fails the run, but only warns for a snippet', async () => {
+  rejectPins = true;
+  try {
+    const pin = { pinEnvironments: 'production' };
+    let r = await runAction({ 'templates/rejected.mjml': mjml('R') }, pin);
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /All templates were synced, but 1 of 1 could not be pinned/);
+
+    r = await runAction({ 'templates/snip.mjml': mjml('S'), 'templates/snip.yaml': 'snippet: true\n' }, pin);
+    assert.equal(r.status, 0, r.stdout);
+    assert.match(r.stdout, /::warning title=Shablon template "snip".*could not be pinned/);
+  } finally {
+    rejectPins = false;
+  }
 });
 
 test('invalid prune input fails', async () => {
